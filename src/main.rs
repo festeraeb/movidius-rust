@@ -7,6 +7,7 @@ use tracing_subscriber::EnvFilter;
 mod bootloader;
 mod device;
 pub mod graph;
+mod glint;
 mod health;
 pub mod mvcmd;
 mod run;
@@ -90,6 +91,42 @@ enum Commands {
 
     /// Print the optimisation names the firmware advertises
     Optimisations,
+
+    /// Glint pass: fixed-weight surface-reflection contrasts of a 4-band water tile, on the stick, checked against the CPU
+    Glint {
+        /// Input tile: little-endian f32, HWC, 4 channels (red, near-infrared, short-wave 1.6, short-wave 2.2), reflectance x 1000
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(long)]
+        width: u32,
+        #[arg(long)]
+        height: u32,
+        /// Window size K (odd, 5 to 11): centre 3 x 3 against the rest of K x K
+        #[arg(short, long, default_value_t = 7)]
+        kernel: usize,
+        /// Output file: little-endian f32, HWC, 6 channels (see src/glint.rs)
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Do the arithmetic on the CPU only (no stick needed)
+        #[arg(long)]
+        cpu_only: bool,
+        /// Use uneven test weights instead of the glint kernels, to prove the tap order on hardware
+        #[arg(long)]
+        selftest: bool,
+        /// Probe only: input channel count for --selftest (default: the glint pass's 4)
+        #[arg(long)]
+        c_in: Option<usize>,
+        /// Probe only: output channel count for --selftest (default: the glint pass's 6)
+        #[arg(long)]
+        c_out: Option<usize>,
+        /// Weights from a file instead (little-endian f32, K*K*4*6 values in the stick's tap order): for probing the layout
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        #[arg(short = 's', long, default_value_t = 12)]
+        shaves: u16,
+        #[arg(long)]
+        save_graph: Option<PathBuf>,
+    },
 
     /// Run a compiled NCSDK v1 graph on an input file and print the result
     Run {
@@ -295,6 +332,95 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::Glint { input, width, height, kernel, out, cpu_only, selftest, c_in, c_out, weights, shaves, save_graph } => {
+            let (ci, co) = (c_in.unwrap_or(glint::C_IN), c_out.unwrap_or(glint::C_OUT));
+            anyhow::ensure!(selftest || (ci == glint::C_IN && co == glint::C_OUT), "--c-in/--c-out are for --selftest probing only");
+            let bytes = std::fs::read(&input).with_context(|| format!("read {}", input.display()))?;
+            let want = (width * height) as usize * ci * 4;
+            anyhow::ensure!(bytes.len() == want, "input is {} bytes; {width} x {height} x {ci} f32 needs {want}", bytes.len());
+            let x16: Vec<u16> = bytes.chunks_exact(4).map(|c| v1::f32_to_f16(f32::from_le_bytes(c.try_into().unwrap()))).collect();
+            let weights = match &weights {
+                Some(p) => {
+                    let b = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
+                    anyhow::ensure!(b.len() == kernel * kernel * ci * co * 4, "weights file has the wrong size for K = {kernel}");
+                    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+                }
+                None if selftest => glint::selftest_kernels_shape(kernel, ci, co),
+                None => glint::kernels(kernel)?,
+            };
+            let cpu = glint::cpu_ref_shape(width as usize, height as usize, kernel, ci, co, &x16, &weights);
+            if let (true, Some(p)) = (cpu_only, &save_graph) {
+                std::fs::write(p, glint::compile_shape(width, height, kernel, ci, co, &weights, shaves)?)?;
+            }
+            let result = if cpu_only {
+                println!("glint: CPU only, {width} x {height}, K = {kernel}");
+                cpu
+            } else {
+                let blob = glint::compile_shape(width, height, kernel, ci, co, &weights, shaves)?;
+                if let Some(p) = &save_graph {
+                    std::fs::write(p, &blob)?;
+                }
+                // Boots the stick if needed and resets it first if a graph is already loaded.
+                let link = v1::prepare_link(DEFAULT_FW)?;
+                let outcome = (|| -> Result<Vec<f32>> {
+                    let mut g = link.allocate_graph(&blob, v1::Options::default())?;
+                    let r = g.infer(&x16)?;
+                    if let Some(e) = &r.device_error {
+                        anyhow::bail!("Movidius firmware reported error: {e}");
+                    }
+                    let raw = r.output_f32();
+                    anyhow::ensure!(raw.len() == cpu.len(), "stick returned {} values, expected {}", raw.len(), cpu.len());
+                    // Measured on the stick 2026-11-23: a convolution's output comes back as rows of planes,
+                    // [y][channel][x], not pixel by pixel. Re-order to HWC.
+                    let (w_, h_) = (width as usize, height as usize);
+                    let mut stick = vec![0.0f32; raw.len()];
+                    for y in 0..h_ {
+                        for c in 0..co {
+                            for x in 0..w_ {
+                                stick[(y * w_ + x) * co + c] = raw[(y * co + c) * w_ + x];
+                            }
+                        }
+                    }
+                    g.deallocate();
+                    // compare away from the zero-padded border as well as over the whole tile
+                    let (w, h, pad) = (width as usize, height as usize, kernel / 2);
+                    let (mut max_all, mut max_in, mut sum) = (0.0f32, 0.0f32, 0.0f64);
+                    for y in 0..h {
+                        for x in 0..w {
+                            for c in 0..co {
+                                let i = (y * w + x) * co + c;
+                                let d = (stick[i] - cpu[i]).abs();
+                                max_all = max_all.max(d);
+                                sum += d as f64;
+                                if y >= pad && y < h - pad && x >= pad && x < w - pad {
+                                    max_in = max_in.max(d);
+                                }
+                            }
+                        }
+                    }
+                    println!(
+                        "glint on the stick: {width} x {height}, K = {kernel}{}; USB wall {:.1} ms, device {:.2} ms",
+                        if selftest { ", SELFTEST weights" } else { "" },
+                        r.wall.as_secs_f64() * 1e3,
+                        r.device_total_ms()
+                    );
+                    println!("  stick first {co}: {:?}", &stick[(pad * w + pad) * co..][..co]);
+                    println!("  CPU   first {co}: {:?}", &cpu[(pad * w + pad) * co..][..co]);
+                    println!("  max abs difference: {max_in:.5} inside, {max_all:.5} with the padded border; mean {:.6}", sum / stick.len() as f64);
+                    Ok(stick)
+                })();
+                // Unload: the graph handle was dropped above; now reset the stick, wait for it to come back as an
+                // unbooted device, and boot the firmware again. Without this the next graph load hangs the stick.
+                let _ = link.reset();
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let _ = bootloader::boot_device(DEFAULT_FW);
+                outcome?
+            };
+            let ob: Vec<u8> = result.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&out, ob).with_context(|| format!("write {}", out.display()))?;
+            println!("wrote {} ({} channels: {})", out.display(), glint::C_OUT, glint::OUT_NAMES.join(", "));
+        }
+
         Commands::Gemm {
             m,
             k,

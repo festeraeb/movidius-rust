@@ -562,6 +562,92 @@ impl GraphBuilder {
         Ok(())
     }
 
+    /// Add a K x K convolution stage, stride 1, zero padding K/2 ("same" size out), laid out the way
+    /// mvNCCompile lays out SqueezeNet's 3x3 convolutions (checked against `fire2/expand3x3`):
+    /// taps are FP16 in the order `[ky][kx][c_in][c_out]`, `tap_dim_x = K*K`, `tap_dim_y = c_in`,
+    /// `tap_dim_z = c_out`. Input and output are HWC FP16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_conv_stage(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        c_in: u32,
+        c_out: u32,
+        k: u32,
+        weights_kkio: &[u16],
+        bias_o: Option<&[u16]>,
+        post_op: PostOp,
+        input_ref: BufferRef,
+        output_ref: BufferRef,
+    ) -> Result<()> {
+        if k == 0 || k % 2 == 0 || k > 11 {
+            bail!("conv kernel must be odd and at most 11, got {k}");
+        }
+        let want = (k * k * c_in * c_out) as usize;
+        if weights_kkio.len() != want {
+            bail!("conv weights length mismatch: expected {k}*{k}*{c_in}*{c_out} = {want}, got {}", weights_kkio.len());
+        }
+        let w_bytes: Vec<u8> = weights_kkio.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let taps_off = self.push_weights_aligned(&w_bytes);
+        let bias_bytes: Vec<u8> = match bias_o {
+            Some(b) => {
+                if b.len() != c_out as usize {
+                    bail!("conv bias length mismatch: expected {c_out}, got {}", b.len());
+                }
+                b.iter().flat_map(|h| h.to_le_bytes()).collect()
+            }
+            None => vec![0u8; (c_out as usize) * 2],
+        };
+        let bias_off = self.push_weights_aligned(&bias_bytes);
+        let op_params_off = self.push_default_op_params();
+        let stage = StageRecord {
+            name: name.to_string(),
+            op: StageOp::Conv2D as u8,
+            opt_mask: 0x8000_0000,
+            radix_y: k as u8,
+            radix_x: k as u8,
+            stride_y: 1,
+            stride_x: 1,
+            pad_y: (k / 2) as u8,
+            pad_x: (k / 2) as u8,
+            pad_style: 2,
+            dim_x: width,
+            dim_y: height,
+            dim_z: c_in,
+            tap_dim_x: k * k,
+            tap_dim_y: c_in,
+            tap_dim_z: c_out,
+            out_dim_x: width,
+            out_dim_y: height,
+            out_dim_z: c_out,
+            input_stride_x: c_in * 2,
+            input_stride_y: width * c_in * 2,
+            input_stride_z: 2,
+            tap_stride_x: c_out * 2,
+            tap_stride_y: c_out * 2,
+            tap_stride_z: 2,
+            out_stride_x: c_out * 2,
+            out_stride_y: width * c_out * 2,
+            out_stride_z: 2,
+            dtype: 2,
+            precision: 2,
+            storage_order: 4,
+            input: input_ref,
+            taps: BufferRef { offset: taps_off, index: BUFFER_WEIGHTS },
+            bias: BufferRef { offset: bias_off, index: BUFFER_WEIGHTS },
+            op_params: BufferRef { offset: op_params_off, index: BUFFER_WEIGHTS },
+            output: output_ref,
+            pre_op: 5,
+            post_op: post_op as u8,
+            post_param1: 0,
+            post_stride_x: 0,
+            post_stride_y: 0,
+        };
+        self.stages.push(stage);
+        Ok(())
+    }
+
     pub fn build(&self) -> Result<Vec<u8>> {
         if self.stages.is_empty() {
             bail!("Cannot build a graph with 0 stages");
