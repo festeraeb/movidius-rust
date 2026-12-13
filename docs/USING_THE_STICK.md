@@ -155,6 +155,39 @@ Ubuntu 18.04 container). Rules we hit:
 * `-s 12` uses all 12 SHAVE cores.
 * The compiler writes weights as fp16.
 
+## Hand-built convolutions: what the firmware accepts (measured 2026-12-13)
+
+`graph::GraphBuilder::add_conv_stage` builds a K x K convolution stage without Intel's compiler. The layout was
+found on an NCS1 with numbered weights (every returned value names the weight that made it) and impulse inputs;
+the probes are `tools/convprobe.py` to `convprobe5.py`.
+
+| Case | What the stick does |
+|---|---|
+| 1 x 1, any channel counts | right: input `[y][x][c]`, weights `[c_in][c_out]`, output `[y][x][c]` |
+| 3 x 3 and 5 x 5, 8 or 16 in, 8 out | right: weights `[ky][kx][c_in][c_out]`, output `[y][x][c]`; every weight checked |
+| 7 x 7, 8 in, 8 out | 324 of 392 weights checked right; the probe's numbered weights run out of half-precision digits for the rest. Random-weight comparison below covers it |
+| 3 x 3, 4 or 2 in, 6 out | WRONG: only the LAST input channel is used; output comes back `[y][channel][x]` |
+| 3 x 3, 8 in, 6 out | refused: "3x3 Convolution outputChannels Dimension too small" |
+| 3 x 3, 1 in, 1 out, 7 x 5 tile | the firmware reset itself (the stick came back by itself after the tool's unload) |
+
+So K x K graphs are built with both channel counts padded up to a multiple of 8 with zero weights
+(`glint::pad8`, `pad_input`, `unpad_output`), and `add_conv_stage` refuses other counts for K > 1.
+An earlier note (2026-11-23) said the output order is `[y][channel][x]`: that is the wrong-answer routine above.
+
+Stick against the CPU reference after the change, one 64 x 64 tile of 4 bands, 6 outputs (values up to about 35):
+
+| Kernel | Weights | Largest difference | Mean difference | Device time |
+|---|---|---|---|---|
+| 3 | uneven test weights | 0.038 | 0.005 | 1.40 ms |
+| 5 | uneven test weights | 0.086 | 0.012 | 2.15 ms |
+| 7 | uneven test weights | 0.215 | 0.020 | 3.32 ms |
+| 7 | glint kernels | 0.097 | 0.009 | 3.28 ms |
+| 9 | glint kernels | 0.109 | 0.012 | 5.10 ms |
+| 11 | glint kernels | 0.124 | 0.014 | 6.57 ms |
+
+One run each. USB wall time per tile was 5.1 to 10.4 ms. The differences are half-precision rounding (weights and
+inputs are rounded to FP16 on both sides; the stick also sums in FP16).
+
 ## What fits, and limits
 
 * Precision: fp16 only. Inputs are converted to fp16, outputs are fp16 (about 3 decimal digits; see the

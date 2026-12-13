@@ -1,7 +1,7 @@
 # movidius-rust
 
 Pure-Rust host for the Intel Movidius Neural Compute Stick 1 (Myriad 2, MA2450): boot the stick over USB,
-load a compiled network, run tensors, read results. No OpenVINO, no Intel NCSDK host library.
+load a compiled network (or one built here, stage by stage), run tensors, read results. Usable as a library (`movidius_rust::{device, v1, graph, glint}`) and as a command-line program. No OpenVINO, no Intel NCSDK host library.
 Intel's device firmware is a black box and is required.
 
 See `docs/USING_THE_STICK.md` for the full guide, `NOTICE` for attribution (Apache-2.0 protocol sources).
@@ -41,6 +41,7 @@ Use the firmware that matches the v1 protocol and the graph compiler:
 | SqueezeNet v1.1 on a real image | top-5 identical to Caffe fp32 on the CPU; largest output difference 0.0032 |
 | Time per inference | about 33.9 ms, set by the stick: the firmware's own layer timings add up to 29.2 ms; USB and host take about 0.4 ms |
 | Two inferences in flight | +1.4% throughput (29.1 to 29.5 per second), so host-side tuning is not worth chasing |
+| Hand-built K x K convolution (glint pass), K = 3 to 11, 64 x 64 x 4 tile (2026-12-13) | matches the CPU FP16 reference: largest difference 0.04 to 0.21 on values up to about 35; 1.4 to 6.6 ms of device time a tile. Channel counts must be multiples of 8 (see docs) |
 
 **One rule:** reset the stick after any graph has run and before loading another, or it can drop off the USB bus
 until it is unplugged. The tool does this for you; see `docs/USING_THE_STICK.md`.

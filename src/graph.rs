@@ -584,6 +584,9 @@ impl GraphBuilder {
         if k == 0 || k % 2 == 0 || k > 11 {
             bail!("conv kernel must be odd and at most 11, got {k}");
         }
+        if k > 1 && (c_in % 8 != 0 || c_out % 8 != 0) {
+            bail!("K x K convolution needs channel counts in multiples of 8 (got {c_in} in, {c_out} out): with other counts the NCS1 firmware uses only the last input channel or refuses the graph. Pad with zero channels (see glint::pad8).");
+        }
         let want = (k * k * c_in * c_out) as usize;
         if weights_kkio.len() != want {
             bail!("conv weights length mismatch: expected {k}*{k}*{c_in}*{c_out} = {want}, got {}", weights_kkio.len());

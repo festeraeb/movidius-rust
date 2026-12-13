@@ -4,15 +4,8 @@ use std::path::PathBuf;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-mod bootloader;
-mod device;
-pub mod graph;
-mod glint;
-mod health;
-pub mod mvcmd;
-mod run;
-mod server;
-pub mod v1;
+use movidius_rust::{bootloader, device, glint, health, run, server, graph, mvcmd, v1};
+
 
 const DEFAULT_FW: &str = "firmware/MvNCAPI-ma2450.mvcmd";
 
@@ -364,23 +357,17 @@ fn main() -> Result<()> {
                 let link = v1::prepare_link(DEFAULT_FW)?;
                 let outcome = (|| -> Result<Vec<f32>> {
                     let mut g = link.allocate_graph(&blob, v1::Options::default())?;
-                    let r = g.infer(&x16)?;
+                    let r = g.infer(&glint::pad_input(&x16, ci))?;
                     if let Some(e) = &r.device_error {
                         anyhow::bail!("Movidius firmware reported error: {e}");
                     }
                     let raw = r.output_f32();
-                    anyhow::ensure!(raw.len() == cpu.len(), "stick returned {} values, expected {}", raw.len(), cpu.len());
-                    // Measured on the stick 2026-11-23: a convolution's output comes back as rows of planes,
-                    // [y][channel][x], not pixel by pixel. Re-order to HWC.
                     let (w_, h_) = (width as usize, height as usize);
-                    let mut stick = vec![0.0f32; raw.len()];
-                    for y in 0..h_ {
-                        for c in 0..co {
-                            for x in 0..w_ {
-                                stick[(y * w_ + x) * co + c] = raw[(y * co + c) * w_ + x];
-                            }
-                        }
-                    }
+                    anyhow::ensure!(raw.len() == w_ * h_ * glint::pad8(co), "stick returned {} values, expected {}", raw.len(), w_ * h_ * glint::pad8(co));
+                    // Measured on the stick 2026-12-13 (tools/convprobe5.py): with channel counts in eights the
+                    // result comes back pixel by pixel, [y][x][channel]. (The 2026-11-23 note here said
+                    // [y][channel][x]: that is the firmware's other routine, which only uses the last input channel.)
+                    let stick = glint::unpad_output(&raw, co);
                     g.deallocate();
                     // compare away from the zero-padded border as well as over the whole tile
                     let (w, h, pad) = (width as usize, height as usize, kernel / 2);
