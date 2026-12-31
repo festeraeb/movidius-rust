@@ -1,0 +1,18 @@
+# The stick as a network service. Run it on every machine that programs ask, and on the one the stick is plugged into:
+# a daemon without a stick passes the work on to the peer that has it. Edit --peers; a machine alone needs none.
+# To keep the stick on our own firmware, add `--home NAME` (a NAME.shvn in the graph folder); see docs/SERVICE.md.
+[Unit]
+Description=Movidius stick: streaming network service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# a user in group video, see 99-movidius.rules
+User=movidius
+ExecStart=/usr/local/bin/movidius-rust daemon --bind 0.0.0.0:8185 --graphs /usr/local/share/movidius/graphs --peers PEER:8185
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -6,6 +6,8 @@ pub const VID_MOVIDIUS: u16 = 0x03e7;
 
 pub const PID_MYRIAD2_UNBOOTED: u16 = 0x2150;
 pub const PID_MYRIAD2_BOOTED: u16 = 0xf63b;
+/// What a stick with our own firmware calls itself (a test number of pid.codes).
+pub const OWN_FIRMWARE: (u16, u16) = (0x1209, 0x0001);
 
 pub const PID_MYRIADX_UNBOOTED: u16 = 0x2485;
 pub const PID_MYRIADX_BOOTLOADER: u16 = 0xf63c;
@@ -15,6 +17,8 @@ pub const PID_MYRIADX_BOOTED: u16 = 0xf63d;
 pub enum DeviceState {
     Unbooted,
     Booted,
+    /// Runs our own firmware (`own`), which Intel's protocol does not reach.
+    Own,
     Unknown,
 }
 
@@ -50,12 +54,14 @@ pub fn scan_devices() -> Result<Vec<MovidiusDeviceInfo>> {
             Err(_) => continue,
         };
 
-        if desc.vendor_id() != VID_MOVIDIUS {
+        let pid = desc.product_id();
+        let own = (desc.vendor_id(), pid) == OWN_FIRMWARE;
+        if desc.vendor_id() != VID_MOVIDIUS && !own {
             continue;
         }
 
-        let pid = desc.product_id();
         let (chip_gen, state) = match pid {
+            _ if own => ("Myriad 2 (MA2450 / NCS1)", DeviceState::Own),
             PID_MYRIAD2_UNBOOTED => ("Myriad 2 (MA2450 / NCS1)", DeviceState::Unbooted),
             PID_MYRIAD2_BOOTED => ("Myriad 2 (MA2450 / NCS1)", DeviceState::Booted),
             PID_MYRIADX_UNBOOTED => ("Myriad X (MA2485 / NCS2)", DeviceState::Unbooted),

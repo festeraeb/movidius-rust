@@ -2,27 +2,20 @@ use anyhow::Result;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::thread::{sleep, spawn};
+use std::thread::spawn;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
 use crate::bootloader::boot_device;
-use crate::device::{scan_devices, DeviceState, PID_MYRIAD2_UNBOOTED};
+use crate::device::{scan_devices, DeviceState};
 use crate::graph::{dissect_graph, DissectedGraph};
-use crate::health;
 use crate::run::{self, InputKind, Preprocess};
-use crate::v1::{Graph, GraphInfo, Link, Options};
+use crate::v1::{Graph, GraphInfo, Options};
 use anyhow::Context;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub struct ServerState {
-    pub firmware_path: String,
-    /// Held while anything talks to the stick, so requests never interleave on the USB link.
-    pub device: Mutex<()>,
-}
-
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -38,158 +31,6 @@ fn json_str(s: &str) -> String {
     o
 }
 
-pub fn start_server(bind_addr: &str, firmware_path: String, auto_boot: bool) -> Result<()> {
-    let state = Arc::new(ServerState { firmware_path, device: Mutex::new(()) });
-
-    if auto_boot {
-        let wd = Arc::clone(&state);
-        spawn(move || {
-            info!("auto-boot watchdog active (interval 5s)");
-            loop {
-                sleep(Duration::from_secs(5));
-                let devices = scan_devices().unwrap_or_default();
-                if devices.iter().any(|d| d.pid == PID_MYRIAD2_UNBOOTED) {
-                    info!("watchdog: unbooted stick (03e7:2150) found, booting");
-                    let _g = wd.device.lock().unwrap();
-                    match boot_device(&wd.firmware_path) {
-                        Ok(res) => info!("watchdog: booted into 0x{:04x} in {:.2?}", res.re_enumerated_pid, res.total_boot_duration),
-                        Err(e) => warn!("watchdog: boot failed: {e:#}"),
-                    }
-                }
-            }
-        });
-    }
-
-    let listener = TcpListener::bind(bind_addr)?;
-    info!("Movidius HTTP daemon listening on http://{bind_addr}");
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let st = Arc::clone(&state);
-                spawn(move || {
-                    if let Err(e) = handle_client(stream, st) {
-                        warn!("client error: {e}");
-                    }
-                });
-            }
-            Err(e) => error!("accept error: {e}"),
-        }
-    }
-    Ok(())
-}
-
-/// Read the v1 state word. Returns (http status, json body).
-fn v1_status(state: &ServerState) -> (u16, String) {
-    let Ok(_g) = state.device.try_lock() else {
-        return (200, "{\"status\":\"busy\",\"detail\":\"another request holds the stick\"}".into());
-    };
-    match Link::open().and_then(|l| health::check(&l)) {
-        Ok(h) => (
-            200,
-            format!(
-                "{{\"status\":\"ok\",\"protocol\":\"ncsdk-v1\",\"myriad_state\":{},\"status_read_us\":{:.0}}}",
-                json_str(&h.state.name()),
-                h.status_read_us
-            ),
-        ),
-        Err(e) => (503, format!("{{\"status\":\"error\",\"error\":{}}}", json_str(&format!("{e:#}")))),
-    }
-}
-
-fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let mut buffer = [0u8; 2048];
-    let n = stream.read(&mut buffer)?;
-    if n == 0 {
-        return Ok(());
-    }
-    let request = String::from_utf8_lossy(&buffer[..n]);
-    let mut parts = request.lines().next().unwrap_or("").split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let target = parts.next().unwrap_or("/");
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-
-    let (code, body) = match (method, path) {
-        ("GET", "/health") => {
-            let devices = scan_devices().unwrap_or_default();
-            if let Some(d) = devices.iter().find(|d| d.state == DeviceState::Booted) {
-                let (c, v1) = v1_status(&state);
-                let healthy = c == 200 && v1.contains("\"status\":\"ok\"");
-                let status = if healthy { "healthy" } else if v1.contains("busy") { "busy" } else { "degraded" };
-                (
-                    if status == "degraded" { 503 } else { 200 },
-                    format!(
-                        "{{\"status\":\"{status}\",\"device\":{},\"usb\":\"booted\",\"pid\":\"0x{:04x}\",\"v1\":{}}}",
-                        json_str(d.chip_generation), d.pid, v1
-                    ),
-                )
-            } else if let Some(d) = devices.iter().find(|d| d.state == DeviceState::Unbooted) {
-                (200, format!("{{\"status\":\"standby\",\"device\":{},\"usb\":\"unbooted\",\"pid\":\"0x{:04x}\"}}", json_str(d.chip_generation), d.pid))
-            } else {
-                (503, "{\"status\":\"not_found\",\"error\":\"No Movidius VPU detected\"}".into())
-            }
-        }
-        ("GET", "/status") => {
-            let list: Vec<String> = scan_devices()
-                .unwrap_or_default()
-                .iter()
-                .map(|d| format!(
-                    "{{\"generation\":{},\"vid\":\"0x{:04x}\",\"pid\":\"0x{:04x}\",\"state\":\"{:?}\",\"bus\":{},\"port\":{}}}",
-                    json_str(d.chip_generation), d.vid, d.pid, d.state, d.bus_number, json_str(&d.port_path)))
-                .collect();
-            (200, format!("{{\"devices\":[{}],\"node\":{}}}", list.join(","), json_str(&node_name())))
-        }
-        ("GET", "/v1/status") => v1_status(&state),
-        ("POST", "/ping") | ("GET", "/ping") => {
-            let count = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("count="))
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(20)
-                .clamp(1, 1000);
-            let _g = state.device.lock().unwrap();
-            match Link::open() {
-                Ok(link) => {
-                    let s = health::ping(&link, count);
-                    let st = s.last_state.map(|x| x.name()).unwrap_or_else(|| "none".into());
-                    (
-                        if s.valid > 0 { 200 } else { 503 },
-                        format!(
-                            "{{\"protocol\":\"ncsdk-v1 status read\",\"sent\":{},\"valid\":{},\"invalid\":{},\"rtt_us\":{{\"min\":{:.0},\"p50\":{:.0},\"avg\":{:.0},\"max\":{:.0}}},\"myriad_state\":{},\"last_error\":{}}}",
-                            s.sent, s.valid, s.invalid, s.min_us, s.p50_us, s.avg_us, s.max_us, json_str(&st), s.last_error.as_deref().map(json_str).unwrap_or_else(|| "null".into())
-                        ),
-                    )
-                }
-                Err(e) => (503, format!("{{\"status\":\"error\",\"error\":{}}}", json_str(&format!("{e:#}")))),
-            }
-        }
-        ("POST", "/boot") => {
-            let _g = state.device.lock().unwrap();
-            match boot_device(&state.firmware_path) {
-                Ok(res) => (
-                    200,
-                    format!(
-                        "{{\"status\":\"ok\",\"booted_pid\":\"0x{:04x}\",\"upload_ms\":{:.2},\"total_ms\":{:.2}}}",
-                        res.re_enumerated_pid,
-                        res.upload_duration.as_secs_f64() * 1000.0,
-                        res.total_boot_duration.as_secs_f64() * 1000.0
-                    ),
-                ),
-                Err(e) => (500, format!("{{\"status\":\"error\",\"error\":{}}}", json_str(&format!("{e:#}")))),
-            }
-        }
-        _ => (404, "{\"error\":\"Not Found\"}".into()),
-    };
-
-    let reason = match code { 200 => "OK", 404 => "Not Found", 500 => "Internal Server Error", 503 => "Service Unavailable", _ => "OK" };
-    let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()?;
-    Ok(())
-}
 
 pub struct LemonadeEngineState {
     pub model_path: String,
@@ -376,7 +217,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     Ok(HttpRequest { method, path: path.to_string(), query: query.to_string(), content_type, body })
 }
 
-fn query_get<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn query_get<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         (k == key).then_some(v)
@@ -477,11 +318,11 @@ fn not_text_generation_error() -> String {
     "{\"error\":{\"message\":\"This engine runs compiled vision graphs on an Intel NCS1 and does not generate text. Use POST /v1/infer with an image or tensor.\",\"type\":\"not_implemented\",\"code\":\"text_generation_unsupported\"}}".to_string()
 }
 
-fn error_json(code: &str, msg: &str) -> String {
+pub(crate) fn error_json(code: &str, msg: &str) -> String {
     format!("{{\"error\":{{\"message\":{},\"type\":{}}}}}", json_str(msg), json_str(code))
 }
 
-fn f32_json(v: f32) -> String {
+pub(crate) fn f32_json(v: f32) -> String {
     if v.is_finite() { format!("{v}") } else { "null".into() }
 }
 
@@ -707,7 +548,7 @@ mod tests {
 }
 
 /// This host's name for /health, read from the kernel; "unknown" if unavailable.
-fn node_name() -> String {
+pub(crate) fn node_name() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|h| h.trim().to_string())
         .unwrap_or_else(|_| "unknown".to_string())

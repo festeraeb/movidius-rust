@@ -1,34 +1,6 @@
-# Using the Movidius NCS1 as an independent second opinion
+# Using the Movidius NCS1 with Intel's firmware
 
-## What the old "Movidius validators" were meant to do
-
-Two pieces of code in the Cesarops repo claimed to be a Movidius stick giving an independent second
-opinion on a detection tile:
-
-* `disciplines/fusion-detection/cesarops-detection/vision-workers/jitter_movidius.py` (Lock 3 jitter worker)
-* `disciplines/fusion-detection/cesarops-detection/jitter-rs/src/validators/movidius.rs` (the `movidius`
-  validator in `jitter-rs`)
-
-The idea was sound: the primary pipeline (CPU `tract`, vision models) produces a candidate (material,
-certainty, thermal evidence). A second, physically separate accelerator running its own network on the same
-input votes on whether it agrees. Agreement raises certainty, disagreement lowers it. Heterogeneous hardware
-and a separately trained network make correlated mistakes less likely.
-
-The code never did that. `_thermal_heuristic` built its "result" from a hash of the tile id and the
-coordinates; `independent_estimate` was a formula on the number of thermal bands. The stick was never asked
-anything. Both were deleted; the evidence rows they produced are not to be trusted (they are listed in the
-hand-off report, not changed here).
-
-## What a real second opinion needs
-
-1. A network trained for the question (for example thermal time-series or tile classifier) with honest
-   held-out evaluation. Nothing on the fleet currently has this; the stick is only the runtime.
-2. That network compiled to an NCSDK v1 graph (fp16).
-3. This host code to load it and run tensors.
-4. A caller that treats the vote as one input and records the raw output vector, the graph md5 and the
-   device timing with the decision, so the vote can be audited.
-
-Do not output a vote when the stick or graph is missing. Return "no vote".
+This guide is about Intel's firmware and its `.graph` files. For our own open firmware see [SERVICE.md](SERVICE.md).
 
 ## Rule: reset the stick after every graph, or it hangs
 
@@ -98,7 +70,7 @@ throttle level stayed 0.
 
 ### 3b. Speed: where the time goes, and pipelining (measured 2026-10-29)
 
-SqueezeNet v1.1 (`-s 12`), dog.jpg, 100 runs, stick on USB 3 (5000M), c4, daemon stopped, default firmware
+SqueezeNet v1.1 (`-s 12`), dog.jpg, 100 runs, stick on USB 3 (5000M), daemon stopped, default firmware
 options. `run -r 100 --pipeline [--no-aux]` runs the serial loop first and then the pipelined loop.
 
 | mode | inferences/s | latency median | latency p90 |
@@ -155,6 +127,39 @@ Ubuntu 18.04 container). Rules we hit:
 * `-s 12` uses all 12 SHAVE cores.
 * The compiler writes weights as fp16.
 
+## Hand-built convolutions: what the firmware accepts (measured 2026-12-13)
+
+`graph::GraphBuilder::add_conv_stage` builds a K x K convolution stage without Intel's compiler. The layout was
+found on an NCS1 with numbered weights (every returned value names the weight that made it) and impulse inputs;
+the probes are `tools/convprobe.py` to `convprobe5.py`.
+
+| Case | What the stick does |
+|---|---|
+| 1 x 1, any channel counts | right: input `[y][x][c]`, weights `[c_in][c_out]`, output `[y][x][c]` |
+| 3 x 3 and 5 x 5, 8 or 16 in, 8 out | right: weights `[ky][kx][c_in][c_out]`, output `[y][x][c]`; every weight checked |
+| 7 x 7, 8 in, 8 out | 324 of 392 weights checked right; the probe's numbered weights run out of half-precision digits for the rest. Random-weight comparison below covers it |
+| 3 x 3, 4 or 2 in, 6 out | WRONG: only the LAST input channel is used; output comes back `[y][channel][x]` |
+| 3 x 3, 8 in, 6 out | refused: "3x3 Convolution outputChannels Dimension too small" |
+| 3 x 3, 1 in, 1 out, 7 x 5 tile | the firmware reset itself (the stick came back by itself after the tool's unload) |
+
+So K x K graphs are built with both channel counts padded up to a multiple of 8 with zero weights
+(`glint::pad8`, `pad_input`, `unpad_output`), and `add_conv_stage` refuses other counts for K > 1.
+An earlier note (2026-11-23) said the output order is `[y][channel][x]`: that is the wrong-answer routine above.
+
+Stick against the CPU reference after the change, one 64 x 64 tile of 4 bands, 6 outputs (values up to about 35):
+
+| Kernel | Weights | Largest difference | Mean difference | Device time |
+|---|---|---|---|---|
+| 3 | uneven test weights | 0.038 | 0.005 | 1.40 ms |
+| 5 | uneven test weights | 0.086 | 0.012 | 2.15 ms |
+| 7 | uneven test weights | 0.215 | 0.020 | 3.32 ms |
+| 7 | glint kernels | 0.097 | 0.009 | 3.28 ms |
+| 9 | glint kernels | 0.109 | 0.012 | 5.10 ms |
+| 11 | glint kernels | 0.124 | 0.014 | 6.57 ms |
+
+One run each. USB wall time per tile was 5.1 to 10.4 ms. The differences are half-precision rounding (weights and
+inputs are rounded to FP16 on both sides; the stick also sums in FP16).
+
 ## What fits, and limits
 
 * Precision: fp16 only. Inputs are converted to fp16, outputs are fp16 (about 3 decimal digits; see the
@@ -177,10 +182,3 @@ Ubuntu 18.04 container). Rules we hit:
   talks to the stick; stop the daemon or use its endpoints when you run the CLI.
 * Thermal: the firmware throttles at 85 and 95 C by default (lower and upper limits). Read the throttle
   level after every run if you depend on timing.
-
-## Wiring it in as a validator (not built)
-
-Make it a remote validator for `jitter-rs` (`JITTER_REMOTE_VALIDATORS=movidius_ncs1=http://c4:PORT`), where
-the remote runs `movidius-rust` against a real compiled network, returns the raw output vector and graph md5,
-and returns HTTP 503 when the stick or graph is not available so that `jitter-rs` skips the vote. There is
-no trained network for the thermal question yet, so no validator was added.

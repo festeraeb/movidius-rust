@@ -340,6 +340,8 @@ impl DeviceOps for RealDevice<'_> {
 /// Open the stick ready to take a graph: boots it if it is not booted, and resets and re-boots it if
 /// it was already booted (a graph may be resident) or is not `waiting`.
 pub fn prepare_link(firmware: &str) -> Result<Link> {
+    // Check the file first: a reset without a firmware to boot leaves the stick unusable for the caller.
+    crate::mvcmd::parse_mvcmd(firmware).with_context(|| format!("stick firmware {firmware}"))?;
     let booted_here = Link::open().is_err();
     if booted_here {
         tracing::info!("stick not booted, booting with {firmware}");
@@ -449,7 +451,8 @@ impl InferenceResult {
 }
 
 impl Graph<'_> {
-    fn link(&self) -> &Link {
+    /// The link this graph was sent over, also for status reads between inferences.
+    pub fn link(&self) -> &Link {
         match &self.link {
             LinkRef::Borrowed(l) => l,
             LinkRef::Owned(l) => l,

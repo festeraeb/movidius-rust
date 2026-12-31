@@ -288,12 +288,13 @@ dependencies = [
 
 [[package]]
 name = "movidius-rust"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
  "image",
  "rusb",
+ "shave12",
  "tracing",
  "tracing-subscriber",
 ]
@@ -421,6 +422,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
 dependencies = [
  "lazy_static",
+]
+
+[[package]]
+name = "shave-asm"
+version = "0.1.0"
+source = "git+https://github.com/festeraeb/myriad-fw?branch=main#2466489c79efa9d89a3a9fb1dbacb206e5ca1093"
+
+[[package]]
+name = "shave-ctl"
+version = "0.1.0"
+source = "git+https://github.com/festeraeb/myriad-fw?branch=main#2466489c79efa9d89a3a9fb1dbacb206e5ca1093"
+
+[[package]]
+name = "shave-nn"
+version = "0.1.0"
+source = "git+https://github.com/festeraeb/myriad-fw?branch=main#2466489c79efa9d89a3a9fb1dbacb206e5ca1093"
+dependencies = [
+ "shave-asm",
+]
+
+[[package]]
+name = "shave12"
+version = "0.1.0"
+source = "git+https://github.com/festeraeb/myriad-fw?branch=main#2466489c79efa9d89a3a9fb1dbacb206e5ca1093"
+dependencies = [
+ "shave-asm",
+ "shave-ctl",
+ "shave-nn",
 ]
 
 [[package]]

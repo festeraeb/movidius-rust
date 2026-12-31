@@ -32,6 +32,7 @@ pub fn boot_device(firmware_path: &str) -> Result<BootResult> {
         header.stage_len
     );
 
+    crate::own::reset_left_behind();
     let (_device, handle, desc) = open_unbooted_device()?;
     info!(
         "Acquired unbooted device: VID: 0x{:04x}, PID: 0x{:04x}",
